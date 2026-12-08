@@ -369,6 +369,9 @@ func (r *mediaFileRepository) ReassignReferences(ctx context.Context, prevID, ne
 	if err := r.reassignBookmark(ctx, prevID, newID); err != nil {
 		return fmt.Errorf("reassigning bookmarks: %w", err)
 	}
+	if err := reassignPlayQueueItems(ctx, r.db, prevID, newID); err != nil {
+		return fmt.Errorf("reassigning playqueue items: %w", err)
+	}
 	upd := Update("playlist_tracks").Set("media_file_id", newID).Where(Eq{"media_file_id": prevID})
 	if _, err := r.executeSQL(ctx, upd); err != nil {
 		return fmt.Errorf("reassigning playlist tracks: %w", err)

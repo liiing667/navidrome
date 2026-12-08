@@ -2,8 +2,10 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,41 +38,111 @@ type playQueue struct {
 func (r *playQueueRepository) Store(ctx context.Context, q *model.PlayQueue, colNames ...string) error {
 	u := loggedUser(ctx)
 
+	if q.Position < 0 && (len(colNames) == 0 || slices.Contains(colNames, "position")) {
+		return fmt.Errorf("invalid playqueue position: %d", q.Position)
+	}
+
 	// Always find existing playqueue for this user
 	existingQueue, err := r.Retrieve(ctx, q.UserID)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		log.Error(ctx, "Error retrieving existing playqueue", "user", u.UserName, err)
 		return err
 	}
+	found := err == nil
 
 	// Use existing ID if found, otherwise keep the provided ID (which may be empty for new records)
-	if !errors.Is(err, model.ErrNotFound) && existingQueue.ID != "" {
+	if found && existingQueue.ID != "" {
 		q.ID = existingQueue.ID
 	}
 
-	// When no specific columns are provided, we replace the whole queue
-	if len(colNames) == 0 {
-		err := r.clearPlayQueue(ctx, q.UserID)
-		if err != nil {
+	// Store no items to actively clear the queue
+	if len(colNames) == 0 && len(q.Items) == 0 {
+		if err := r.clearPlayQueue(ctx, q.UserID); err != nil {
 			log.Error(ctx, "Error deleting previous playqueue", "user", u.UserName, err)
 			return err
 		}
-		if len(q.Items) == 0 {
-			return nil
-		}
+		return nil
 	}
 
-	pq := r.fromModel(q)
-	if pq.ID == "" {
-		pq.CreatedAt = time.Now()
+	// A whole replacement deletes before inserting, so it must run in a transaction to keep the
+	// previous queue when the insert fails. Without a transaction-capable DB, update in place.
+	if len(colNames) == 0 && found && canBeginTx(r.db) {
+		err = InTx(ctx, r.db, func(db DBTX) error {
+			tx := *r
+			tx.db = db
+			if err := tx.clearPlayQueue(ctx, q.UserID); err != nil {
+				return err
+			}
+			return tx.writeQueue(ctx, q, colNames...)
+		})
+	} else {
+		err = r.writeQueue(ctx, q, colNames...)
 	}
-	pq.UpdatedAt = time.Now()
-	_, err = r.put(ctx, pq.ID, &pq, colNames...)
 	if err != nil {
 		log.Error(ctx, "Error saving playqueue", "user", u.UserName, err)
 		return err
 	}
 	return nil
+}
+
+func (r *playQueueRepository) writeQueue(ctx context.Context, q *model.PlayQueue, colNames ...string) error {
+	pq := r.fromModel(q)
+	if pq.ID == "" {
+		pq.CreatedAt = time.Now()
+	}
+	pq.UpdatedAt = time.Now()
+	newID, err := r.put(ctx, pq.ID, &pq, colNames...)
+	if err != nil {
+		return err
+	}
+	q.ID = newID
+	return nil
+}
+
+func canBeginTx(db DBTX) bool {
+	_, ok := db.(interface {
+		BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+	})
+	return ok
+}
+
+// reassignPlayQueueItems replaces prevID with newID in every stored queue, keeping each item's position.
+func reassignPlayQueueItems(ctx context.Context, db DBTX, prevID, newID string) error {
+	type storedQueue struct {
+		ID    string `db:"id"`
+		Items string `db:"items"`
+	}
+	sel := Select("id", "items").From("playqueue").Where(Expr("instr(items, ?) > 0", prevID))
+	queues, err := sel.All[[]storedQueue](ctx, db)
+	if err != nil {
+		return err
+	}
+	for _, queue := range queues {
+		items, changed := replaceQueueItemID(queue.Items, prevID, newID)
+		if !changed {
+			continue
+		}
+		upd := Update("playqueue").Set("items", items).Where(Eq{"id": queue.ID})
+		if _, err := ExecWith(ctx, db, upd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func replaceQueueItemID(items, prevID, newID string) (string, bool) {
+	parts := strings.Split(items, ",")
+	changed := false
+	for i, id := range parts {
+		if id == prevID {
+			parts[i] = newID
+			changed = true
+		}
+	}
+	if !changed {
+		return items, false
+	}
+	return strings.Join(parts, ","), true
 }
 
 func (r *playQueueRepository) RetrieveWithMediaFiles(ctx context.Context, userId string) (*model.PlayQueue, error) {

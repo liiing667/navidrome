@@ -2,6 +2,7 @@ package subsonic
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -45,7 +46,10 @@ func (api *Router) CreateBookmark(r *http.Request) (*responses.Subsonic, error) 
 	}
 
 	comment, _ := p.String("comment")
-	position := p.Int64Or("position", 0)
+	position, err := positionParam(p)
+	if err != nil {
+		return nil, err
+	}
 
 	repo := api.ds.MediaFile()
 	ok, err := repo.Exists(r.Context(), id)
@@ -114,7 +118,10 @@ func (api *Router) SavePlayQueue(r *http.Request) (*responses.Subsonic, error) {
 	p := req.Params(r)
 	ids := p.Strings("id")
 	currentID, _ := p.String("current")
-	position := p.Int64Or("position", 0)
+	position, err := positionParam(p)
+	if err != nil {
+		return nil, err
+	}
 
 	user, _ := request.UserFrom(r.Context())
 	client, _ := request.ClientFrom(r.Context())
@@ -187,9 +194,11 @@ func (api *Router) SavePlayQueueByIndex(r *http.Request) (*responses.Subsonic, e
 	p := req.Params(r)
 	ids := p.Strings("id")
 
-	position := p.Int64Or("position", 0)
+	position, err := positionParam(p)
+	if err != nil {
+		return nil, err
+	}
 
-	var err error
 	var currentIndex int
 
 	if len(ids) > 0 {
@@ -222,4 +231,19 @@ func (api *Router) SavePlayQueueByIndex(r *http.Request) (*responses.Subsonic, e
 		return nil, err
 	}
 	return newResponse(), nil
+}
+
+// positionParam reads an optional playback position that must be a non-negative integer.
+func positionParam(p *req.Values) (int64, error) {
+	position, err := p.Int64("position")
+	if errors.Is(err, req.ErrMissingParam) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if position < 0 {
+		return 0, fmt.Errorf("%w: 'position' must not be negative", req.ErrInvalidParam)
+	}
+	return position, nil
 }

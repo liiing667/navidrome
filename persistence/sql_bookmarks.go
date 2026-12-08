@@ -73,6 +73,9 @@ func (r bookmarks) bmkUpsert(ctx context.Context, itemID, comment string, positi
 
 func (r bookmarks) AddBookmark(ctx context.Context, id, comment string, position int64) error {
 	user, _ := request.UserFrom(ctx)
+	if position < 0 {
+		return fmt.Errorf("invalid bookmark position: %d", position)
+	}
 	err := r.bmkUpsert(ctx, id, comment, position)
 	if err != nil {
 		log.Error(ctx, "Error adding bookmark", "id", id, "user", user.UserName, "position", position, "comment", comment)
@@ -149,9 +152,31 @@ func (r bookmarks) GetBookmarks(ctx context.Context) (model.Bookmarks, error) {
 }
 
 func (r bookmarks) reassignBookmark(ctx context.Context, prevID, newID string) error {
-	upd := Expr("update or ignore "+bookmarkTable+" set item_id = ? where item_type = ? and item_id = ?",
+	if prevID == newID {
+		return nil
+	}
+	// Copy each bookmark to the new id, keeping the record with the latest updated_at on conflict
+	ins := Expr(`
+insert into `+bookmarkTable+` (user_id, item_id, item_type, comment, position, changed_by, created_at, updated_at)
+select user_id, ?, item_type, comment, position, changed_by, created_at, updated_at
+from `+bookmarkTable+`
+where item_type = ? and item_id = ?
+on conflict (user_id, item_id, item_type) do update set
+	comment = excluded.comment,
+	position = excluded.position,
+	changed_by = excluded.changed_by,
+	created_at = excluded.created_at,
+	updated_at = excluded.updated_at
+where coalesce(julianday(excluded.updated_at), -1) > coalesce(julianday(`+bookmarkTable+`.updated_at), -1)`,
 		newID, r.tableName, prevID)
-	_, err := r.executeSQL(ctx, upd)
+	if _, err := r.executeSQL(ctx, ins); err != nil {
+		return err
+	}
+	del := Delete(bookmarkTable).Where(And{
+		Eq{bookmarkTable + ".item_type": r.tableName},
+		Eq{bookmarkTable + ".item_id": prevID},
+	})
+	_, err := r.executeSQL(ctx, del)
 	return err
 }
 

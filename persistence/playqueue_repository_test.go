@@ -2,6 +2,8 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/navidrome/navidrome/db/sqlb"
@@ -220,6 +222,58 @@ var _ = Describe("PlayQueueRepository", func() {
 			Expect(actual.Position).To(Equal(int64(100))) // Should remain unchanged
 			Expect(actual.Items).To(HaveLen(2))           // Should remain unchanged
 		})
+
+		It("keeps the previous queue when a full replacement fails to write", func() {
+			initial := aPlayQueue("userid", 1, 45, songComeTogether, songDayInALife)
+			Expect(repo.Store(ctx, initial)).To(Succeed())
+
+			failing := &failingExecDBTX{DBTX: testDB(), fail: true}
+			failingRepo := newSQLStore(failing).PlayQueue()
+			replacement := aPlayQueue("userid", 0, 0, songAntenna)
+
+			Expect(failingRepo.Store(ctx, replacement)).To(MatchError("write failed"))
+
+			actual, err := repo.RetrieveWithMediaFiles(ctx, "userid")
+			Expect(err).ToNot(HaveOccurred())
+			AssertPlayQueue(initial, actual)
+
+			failing.fail = false
+			Expect(failingRepo.Store(ctx, replacement)).To(Succeed())
+			actual, err = repo.RetrieveWithMediaFiles(ctx, "userid")
+			Expect(err).ToNot(HaveOccurred())
+			AssertPlayQueue(replacement, actual)
+		})
+
+		It("keeps the previous queue when the database rejects the insert", func() {
+			initial := aPlayQueue("userid", 1, 45, songComeTogether, songDayInALife)
+			Expect(repo.Store(ctx, initial)).To(Succeed())
+
+			_, err := testDB().ExecContext(ctx, `create trigger fail_playqueue_insert before insert on playqueue
+				begin select raise(abort, 'write failed'); end`)
+			Expect(err).ToNot(HaveOccurred())
+			DeferCleanup(func() {
+				_, _ = testDB().ExecContext(ctx, "drop trigger fail_playqueue_insert")
+			})
+			replacement := aPlayQueue("userid", 0, 0, songAntenna)
+
+			Expect(repo.Store(ctx, replacement)).To(MatchError(ContainSubstring("write failed")))
+
+			actual, err := repo.RetrieveWithMediaFiles(ctx, "userid")
+			Expect(err).ToNot(HaveOccurred())
+			AssertPlayQueue(initial, actual)
+		})
+
+		It("rejects a negative position and keeps the previous queue", func() {
+			initial := aPlayQueue("userid", 1, 45, songComeTogether)
+			Expect(repo.Store(ctx, initial)).To(Succeed())
+
+			negative := aPlayQueue("userid", 0, -1, songAntenna)
+			Expect(repo.Store(ctx, negative)).To(HaveOccurred())
+
+			actual, err := repo.RetrieveWithMediaFiles(ctx, "userid")
+			Expect(err).ToNot(HaveOccurred())
+			AssertPlayQueue(initial, actual)
+		})
 	})
 
 	Describe("Retrieve", func() {
@@ -426,6 +480,18 @@ var _ = Describe("PlayQueueRepository", func() {
 		})
 	})
 })
+
+type failingExecDBTX struct {
+	sqlb.DBTX
+	fail bool
+}
+
+func (d *failingExecDBTX) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d.fail {
+		return nil, errors.New("write failed")
+	}
+	return d.DBTX.ExecContext(ctx, query, args...)
+}
 
 func countPlayQueues(repo model.PlayQueueRepository, userId string) int {
 	GinkgoHelper()

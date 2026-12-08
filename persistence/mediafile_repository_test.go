@@ -1057,6 +1057,46 @@ var _ = Describe("MediaRepository", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(bookmarks).To(ContainElement(SatisfyAll(HaveField("Item.ID", next.ID), HaveField("Comment", "next"))))
 		})
+
+		It("keeps the bookmark with the latest update time when both exist", func() {
+			Expect(mr.AddBookmark(ctx, next.ID, "older", 7)).To(Succeed())
+			Expect(mr.AddBookmark(ctx, prev.ID, "newer", 42)).To(Succeed())
+			_, err := sqlb.Expr("update bookmark set updated_at = ? where item_id = ?", time.Now().Add(time.Minute), prev.ID).Exec(ctx, testDB())
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(mr.ReassignReferences(ctx, prev.ID, next.ID)).To(Succeed())
+
+			bookmarks, err := mr.GetBookmarks(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(bookmarks).To(ConsistOf(SatisfyAll(
+				HaveField("Item.ID", next.ID),
+				HaveField("Comment", "newer"),
+				HaveField("Position", int64(42)),
+			)))
+		})
+
+		It("keeps every playqueue item, its order, current index and position", func() {
+			queueRepo := newSQLStore(testDB()).PlayQueue()
+			queue := &model.PlayQueue{
+				UserID:   "userid",
+				Current:  2,
+				Position: 42,
+				Items:    model.MediaFiles{{ID: prev.ID}, {ID: next.ID}, {ID: prev.ID}, {ID: next.ID}},
+			}
+			Expect(queueRepo.Store(ctx, queue)).To(Succeed())
+			DeferCleanup(func() { _ = queueRepo.Clear(ctx, "userid") })
+
+			Expect(mr.ReassignReferences(ctx, prev.ID, next.ID)).To(Succeed())
+
+			actual, err := queueRepo.Retrieve(ctx, "userid")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(actual.Items).To(HaveLen(4))
+			for _, item := range actual.Items {
+				Expect(item.ID).To(Equal(next.ID))
+			}
+			Expect(actual.Current).To(Equal(2))
+			Expect(actual.Position).To(Equal(int64(42)))
+		})
 	})
 
 	Describe("FindByPaths", func() {

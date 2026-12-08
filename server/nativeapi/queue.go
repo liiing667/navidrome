@@ -146,13 +146,20 @@ func saveQueue(ds model.DataStore) http.HandlerFunc {
 		ids := gg.V(payload.Ids)
 		items := createMediaFileItems(ids)
 		current := gg.V(payload.Current)
+		if !validatePosition(w, payload.Position) {
+			return
+		}
 		if len(ids) > 0 && !validateCurrentIndex(w, current, len(ids)) {
 			return
+		}
+		position := int64(0)
+		if payload.Position != nil {
+			position = *payload.Position
 		}
 		pq := &model.PlayQueue{
 			UserID:    user.ID,
 			Current:   current,
-			Position:  max(gg.V(payload.Position), 0),
+			Position:  position,
 			ChangedBy: client,
 			Items:     items,
 		}
@@ -177,6 +184,9 @@ func updateQueue(ds model.DataStore) http.HandlerFunc {
 
 		// Extract user and client information from request context
 		user, client := extractUserAndClient(ctx)
+		if !validatePosition(w, payload.Position) {
+			return
+		}
 
 		// Initialize play queue with user ID and client info
 		pq := &model.PlayQueue{UserID: user.ID, ChangedBy: client}
@@ -247,7 +257,7 @@ func updateQueue(ds model.DataStore) http.HandlerFunc {
 
 		// Handle playback position update
 		if payload.Position != nil {
-			pq.Position = max(*payload.Position, 0) // Ensure position is non-negative
+			pq.Position = *payload.Position
 			cols = append(cols, "position")
 
 			if payload.Ids == nil && payload.Current == nil {
@@ -276,6 +286,15 @@ func updateQueue(ds model.DataStore) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// validatePosition rejects a negative playback position without changing the stored queue.
+func validatePosition(w http.ResponseWriter, position *int64) bool {
+	if position != nil && *position < 0 {
+		http.Error(w, "position must not be negative", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func clearQueue(ds model.DataStore) http.HandlerFunc {

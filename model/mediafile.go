@@ -595,8 +595,8 @@ type MediaFileRepository interface {
 	DeleteMissing(ctx context.Context, ids []string) error
 	DeleteAllMissing(ctx context.Context) (int64, error)
 	FindByPaths(ctx context.Context, paths []string) (MediaFiles, error)
-	// ReassignReferences moves annotations, bookmarks and playlist entries from prevID to newID,
-	// keeping newID's own row wherever a user has both.
+	// ReassignReferences moves annotations, bookmarks, playlist and playqueue entries from prevID to
+	// newID. Annotations keep newID's own row; bookmarks keep the most recently updated one.
 	ReassignReferences(ctx context.Context, prevID, newID string) error
 
 	// The following methods are used exclusively by the scanner:
